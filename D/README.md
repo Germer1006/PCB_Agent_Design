@@ -9,6 +9,7 @@
 | [stm32/preview.c](stm32/preview.c) | STM32G431 隔离预览，配置 TIM1 内部时序、ADC1 三通道注入采样和 USART1 调试 |
 | [build.py](build.py) | 主机构建及回归、ARM 交叉编译、输出哈希和验证清单 |
 | [验证与交接记录](VALIDATION.md) | EXP02 焊盘核对结果、模型范围、硬件联调缺口 |
+| [负载阶跃实验](experiments/README.md) | 两组已复现工况的结论、时序图和原始轨迹 |
 | [个人实验记录](个人实验记录.md) | 自选负载工况、仿真预测与观察、后续实板测量 |
 
 ## 运行

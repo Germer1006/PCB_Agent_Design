@@ -1,0 +1,4 @@
+Phase-end values from the averaged model:
+1  30 ohm  CV  12.0012 V  0.4000 A
+2  26.5 ohm  CV  11.9991 V  0.4528 A
+3  30 ohm  CV  12.0007 V  0.4000 A
