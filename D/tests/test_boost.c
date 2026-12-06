@@ -2,15 +2,23 @@
 #include "boost_params.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static uint16_t sample_code(double value, double per_code)
+{
+    return (uint16_t)fmin(ADC_FULL_SCALE, fmax(0.0, value / per_code + 0.5));
+}
 
 static BoostFrame sample(float vin, float vout, float iout)
 {
     return (BoostFrame){
-        .vin = (uint16_t)(vin / VIN_V_PER_CODE + 0.5f),
-        .vout = (uint16_t)(vout / VOUT_V_PER_CODE + 0.5f),
-        .iout = (uint16_t)(iout / IOUT_A_PER_CODE + 0.5f),
+        .vin = sample_code(vin, VIN_V_PER_CODE),
+        .vout = sample_code(vout, VOUT_V_PER_CODE),
+        .iout = sample_code(iout, IOUT_A_PER_CODE),
     };
 }
 
@@ -22,7 +30,6 @@ static Boost ready(BoostFrame frame)
         boost_step(&boost, &frame, BOOST_ENABLE, 0, true, false);
         assert(boost.ccr == 0);
     }
-    assert(boost.state == BOOST_STANDBY);
     return boost;
 }
 
@@ -32,6 +39,7 @@ static void enables_only_after_checks(void)
     const BoostFrame low = sample(4.4f, 4.0f, 0.25f);
     const BoostFrame precharged = sample(5.0f, 12.5f, 0.25f);
     Boost boost = ready(normal);
+    assert(boost.state == BOOST_STANDBY);
     boost_step(&boost, &normal, BOOST_ENABLE, 0, false, false);
     boost_step(&boost, &low, BOOST_ENABLE, 0, true, false);
     boost_step(&boost, &precharged, BOOST_ENABLE, 0, true, false);
@@ -133,12 +141,24 @@ typedef struct {
     double current;
 } Plant;
 
+typedef struct {
+    double voltage;
+    double load_current;
+    BoostMode mode;
+    bool recorded;
+} Observation;
+
+static const double plant_input_v = 5.0;
+static const double diode_drop_v = 0.49;
+static const double series_ohm = 0.16;
+
 static Plant derivative(Plant point, double duty, double load)
 {
     const double off = 1.0 - duty;
     /* Illustrative averaged CCM plant. This omits switching ripple and sampling filters. */
     return (Plant){
-        .current = (5.0 - off * (point.voltage + 0.49) - 0.16 * point.current) / 68e-6,
+        .current = (plant_input_v - off * (point.voltage + diode_drop_v)
+                    - series_ohm * point.current) / 68e-6,
         .voltage = (off * point.current - point.voltage / load) / 100e-6,
     };
 }
@@ -152,53 +172,102 @@ static Plant plant_step(Plant point, double duty, double load)
     return (Plant){point.voltage + dt * b.voltage, fmax(0.0, point.current + dt * b.current)};
 }
 
-static void averaged_cv_cc_cv(void)
+static BoostFault simulate_load_steps(const double loads[3], FILE *trace, Observation end[3])
 {
-    Plant point = {.voltage = 4.486, .current = 0.1495};
-    Boost boost = ready(sample(5.0f, (float)point.voltage, (float)(point.voltage / 30.0)));
-    FILE *trace = fopen("averaged.csv", "w");
-    assert(trace);
+    const double idle_current = (plant_input_v - diode_drop_v) / (loads[0] + series_ohm);
+    Plant point = {.voltage = idle_current * loads[0], .current = idle_current};
+    Boost boost = ready(sample((float)plant_input_v, (float)point.voltage, (float)idle_current));
+    const unsigned phase_ticks = CTRL_FREQ_HZ / 10u;
     fprintf(trace, "time_s,load_ohm,vout_v,iout_a,ccr,mode,state\n");
-    double steady_cv = 0.0;
-    double steady_cc = 0.0;
-    double recovered_cv = 0.0;
-    for (unsigned tick = 0; tick < 6000; ++tick) {
-        const double load = tick < 2000 || tick >= 4000 ? 30.0 : 22.0;
+    for (unsigned tick = 0; tick < 3u * phase_ticks; ++tick) {
+        const unsigned phase = tick / phase_ticks;
+        const double load = loads[phase];
+        const double load_current = point.voltage / load;
         const uint16_t applied_ccr = boost.ccr;
-        const BoostFrame frame = sample(5.0f, (float)point.voltage, (float)(point.voltage / load));
+        const BoostFrame frame = sample((float)plant_input_v, (float)point.voltage, (float)load_current);
         boost_step(&boost, &frame, tick == 0 ? BOOST_ENABLE : BOOST_NONE, applied_ccr, true, false);
-        assert(boost.fault == BOOST_OK && boost.ccr <= PWM_CCR_MAX);
-        if (tick % 10u == 0) {
-            fprintf(trace, "%.6f,%.0f,%.6f,%.6f,%u,%u,%u\n", tick / (double)CTRL_FREQ_HZ,
-                    load, point.voltage, point.voltage / load, applied_ccr, boost.mode, boost.state);
+        assert(boost.ccr <= PWM_CCR_MAX);
+        if (tick % 10u == 0 || boost.fault != BOOST_OK) {
+            fprintf(trace, "%.6f,%.9g,%.6f,%.6f,%u,%u,%u\n", tick / (double)CTRL_FREQ_HZ,
+                    load, point.voltage, load_current, applied_ccr, boost.mode, boost.state);
         }
-        if (tick == 1999) {
-            assert(boost.mode == BOOST_CV);
-            steady_cv = point.voltage;
+        if (boost.fault != BOOST_OK) {
+            break;
         }
-        if (tick == 3999) {
-            assert(boost.mode == BOOST_CC);
-            steady_cc = point.voltage / load;
-        }
-        if (tick == 5999) {
-            assert(boost.mode == BOOST_CV);
-            recovered_cv = point.voltage;
+        if ((tick + 1u) % phase_ticks == 0) {
+            end[phase] = (Observation){point.voltage, load_current, boost.mode, true};
         }
         for (unsigned cycle = 0; cycle < PWM_FSW_HZ / CTRL_FREQ_HZ; ++cycle) {
             /* The old compare applies for one control interval (A's delay assumption). */
             point = plant_step(point, applied_ccr / (double)(PWM_ARR + 1u), load);
         }
     }
-    assert(fclose(trace) == 0);
-    assert(fabs(steady_cv - VOUT_SET_V) <= 0.05 * VOUT_SET_V);
-    assert(fabs(steady_cc - IOUT_SET_A) <= 0.05 * IOUT_SET_A);
-    assert(fabs(recovered_cv - VOUT_SET_V) <= 0.05 * VOUT_SET_V);
-    printf("averaged CV -> CC -> CV: %.4f V -> %.4f A -> %.4f V\n",
-           steady_cv, steady_cc, recovered_cv);
+    return boost.fault;
 }
 
-int main(void)
+static void averaged_cv_cc_cv(void)
 {
+    const double loads[3] = {30.0, 22.0, 30.0};
+    Observation end[3];
+    FILE *trace = fopen("averaged.csv", "w");
+    assert(trace);
+    assert(simulate_load_steps(loads, trace, end) == BOOST_OK);
+    assert(fclose(trace) == 0);
+    assert(end[0].mode == BOOST_CV && end[1].mode == BOOST_CC && end[2].mode == BOOST_CV);
+    assert(fabs(end[0].voltage - VOUT_SET_V) <= 0.05 * VOUT_SET_V);
+    assert(fabs(end[1].load_current - IOUT_SET_A) <= 0.05 * IOUT_SET_A);
+    assert(fabs(end[2].voltage - VOUT_SET_V) <= 0.05 * VOUT_SET_V);
+    printf("averaged CV -> CC -> CV: %.4f V -> %.4f A -> %.4f V\n",
+           end[0].voltage, end[1].load_current, end[2].voltage);
+}
+
+static int run_experiment(char *argv[])
+{
+    double loads[3];
+    for (unsigned i = 0; i < 3; ++i) {
+        const char *value = argv[i + 2];
+        char *end;
+        errno = 0;
+        loads[i] = strtod(value, &end);
+        if (errno || end == value || *end || !isfinite(loads[i]) || loads[i] < 1.0) {
+            fprintf(stderr, "Invalid load %s. Use a finite resistance of at least 1 ohm.\n", value);
+            return 1;
+        }
+    }
+    FILE *trace = fopen(argv[5], "wx");
+    if (!trace) {
+        perror("Create experiment CSV (use a new file name)");
+        return 1;
+    }
+    Observation observations[3] = {0};
+    const BoostFault fault = simulate_load_steps(loads, trace, observations);
+    if (fclose(trace) != 0) {
+        perror("Write experiment CSV");
+        return 1;
+    }
+    puts("Phase-end values from the averaged model:");
+    for (unsigned i = 0; i < 3 && observations[i].recorded; ++i) {
+        const Observation point = observations[i];
+        const char *mode = point.mode == BOOST_CV ? "CV" : point.mode == BOOST_CC ? "CC" : "IDLE";
+        printf("%u  %.9g ohm  %s  %.4f V  %.4f A\n",
+               i + 1, loads[i], mode, point.voltage, point.load_current);
+    }
+    if (fault != BOOST_OK) {
+        printf("Model stopped on firmware fault %u. Trace ends at the fault sample.\n", fault);
+        return 2;
+    }
+    return 0;
+}
+
+int main(int argc, char *argv[])
+{
+    if (argc != 1) {
+        if (argc == 6 && strcmp(argv[1], "--experiment") == 0) {
+            return run_experiment(argv);
+        }
+        fprintf(stderr, "Usage: %s [--experiment R1 R2 R3 new-trace.csv]\n", argv[0]);
+        return 1;
+    }
     enables_only_after_checks();
     puts("PASS startup, output interlock, ramp, limits and stop");
     faults_latch_and_recovery_requires_a_new_enable();

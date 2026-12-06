@@ -9,6 +9,7 @@
 | [stm32/preview.c](stm32/preview.c) | STM32G431 隔离预览，配置 TIM1 内部时序、ADC1 三通道注入采样和 USART1 调试 |
 | [build.py](build.py) | 主机构建及回归、ARM 交叉编译、输出哈希和验证清单 |
 | [验证与交接记录](VALIDATION.md) | EXP02 焊盘核对结果、模型范围、硬件联调缺口 |
+| [个人实验记录](个人实验记录.md) | 自选负载工况、仿真预测与观察、后续实板测量 |
 
 ## 运行
 
@@ -25,6 +26,8 @@ python -B D/build.py stm32 --cmsis-core path/to/CMSIS/Core/Include --cmsis-devic
 `--design` 可指定与预览配置兼容的 A 交接目录，默认使用 r6。两个构建均可传 `--gerber`，将核对的焊盘编号、网络名和 ZIP 哈希记入 `result.json`。指定 `--require-power-ready` 时当前预览返回 2，上游参数或 Gerber 标签冲突时返回 1。
 
 主机构建落在 `D/build/host/`，包含回归结果与 `averaged.csv`。ARM 构建落在 `D/build/stm32/`，包含 `boost_preview.elf`、`boost_preview.hex`、已核对的复位向量和文件哈希。
+
+主机程序也接受 `--experiment R1 R2 R3 新轨迹.csv`，用三段自选电阻运行同一套 C 控制代码。每段持续 100 ms，终端显示各段末端的模式、电压和电流。触发保护时返回 2，并保存截至故障的轨迹。用 [个人实验记录](个人实验记录.md) 保存预测、结果和判断。
 
 ## 控制行为
 
